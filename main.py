@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from typing import Optional
 import anthropic
 from dotenv import load_dotenv
+from storage import StorageUnavailableError
 
 load_dotenv()
 
@@ -278,9 +279,33 @@ class RecommendRequest(BaseModel):
     has_etc: bool = True           # ETC割引あり
 
 
+@app.exception_handler(StorageUnavailableError)
+async def _storage_unavailable(request, exc):
+    """保存先に繋がらない時は、空のデータで続けず 503 で止める"""
+    from fastapi.responses import JSONResponse
+    return JSONResponse(
+        status_code=503,
+        content={"error": "ただいまデータの保存先に接続できません。しばらく後で再度お試しください。"},
+    )
+
+
 @app.get("/ping")
 async def ping():
     return {"status": "ok"}
+
+
+@app.get("/api/storage-check")
+async def storage_check():
+    """Upstash の死活確認 兼 無操作アーカイブ防止（GitHub Actions から毎日呼ぶ）"""
+    import storage as _storage
+    status = _storage.ping()
+    try:
+        _storage.save("_keepalive", {"ok": True})
+        rw_ok = _storage.load("_keepalive").get("ok") is True
+    except Exception as e:
+        rw_ok = False
+        status += f" | RW error: {type(e).__name__}"
+    return {"storage": status, "read_write": rw_ok}
 
 @app.head("/ping")
 async def ping_head():
@@ -715,9 +740,11 @@ async def requirements_page():
 # 管理ページ
 # ─────────────────────────────────────────
 def _check_admin(key: str):
+    """ADMIN_KEY が未設定なら管理ページは開かない（以前はコードの既定値で開けた）"""
+    import hmac
     from fastapi import HTTPException
-    secret = os.environ.get("ADMIN_KEY", "tripos-admin")
-    if key != secret:
+    secret = os.environ.get("ADMIN_KEY", "")
+    if not secret or not hmac.compare_digest(key.encode("utf-8"), secret.encode("utf-8")):
         raise HTTPException(status_code=403, detail="Forbidden")
 
 @app.get("/admin")

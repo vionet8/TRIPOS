@@ -1,0 +1,40 @@
+# 本番ストレージ（Upstash Redis）の死活監視 兼 無操作アーカイブ防止
+#
+# Upstash の無料DBは一定期間（14日程度）読み書きが無いとアーカイブされる。
+# 毎日1回、本番の /api/storage-check を叩いて Redis に読み書きさせる。
+# 読み書きに失敗したらこのジョブが失敗し、GitHub からメールで通知が届く。
+# Render の無料プランはスリープから起きるのに1分ほどかかるので、長めに待つ。
+name: Storage Keepalive
+
+on:
+  schedule:
+    - cron: "17 21 * * *"  # 毎日 06:17 JST（UTC 21:17）
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 本番のRedis読み書きを確認
+        run: |
+          body=""
+          for i in 1 2 3; do
+            if body=$(curl -sS --fail --max-time 90 https://tripos-fgw0.onrender.com/api/storage-check); then
+              break
+            fi
+            body=""
+            sleep 30
+          done
+          echo "$body"
+          echo "$body" | python3 -c '
+          import json, sys
+          try:
+              d = json.load(sys.stdin)
+          except Exception:
+              print("::error::本番に接続できませんでした。")
+              sys.exit(1)
+          ok = d.get("read_write") is True and str(d.get("storage", "")).startswith("Redis OK")
+          if not ok:
+              print("::error::本番のRedisに読み書きできません。Upstashのコンソールでデータベースの状態を確認してください。")
+          sys.exit(0 if ok else 1)
+          '
